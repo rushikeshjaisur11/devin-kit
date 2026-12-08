@@ -6,10 +6,15 @@ Checks on changed Python (and SQL) vs merge-base(BASE, HEAD), including uncommit
   UNUSED      new function/class is referenced nowhere -> speculative code
   COMPLEXITY  touched function is too branchy or too long, or got much worse
   BUG         mutable default args, silent excepts, `is` with literals, missing awaits on asyncio, etc.
+  SECURITY    shell=True, os.system, eval/exec, pickle/yaml.load on data, verify=False, mktemp, secret fallbacks
+  IMPORT      new import of a module, submodule or name that does not exist in the installed environment
+              or the repo (packages neither installed nor declared in requirements/pyproject; optional
+              imports in try/except ImportError, suppress(ImportError), platform checks or functions are skipped)
   PERF        PySpark collect/toPandas/UDF/actions in loops, pandas row loops, I/O per loop iteration, SELECT *
 
   review_diff.py                 # base auto: origin/main, main, master, ...
   review_diff.py --base develop --max-complexity 12
+Run it with the project's interpreter (its venv) so IMPORT checks the versions the project really uses.
 Exit 0 = nothing found, 1 = findings to fix or justify in the PR.
 """
 from __future__ import annotations
@@ -18,10 +23,15 @@ import argparse
 import ast
 import copy
 import difflib
+import functools
+import importlib.metadata
+import importlib.util
+import json
 import os
 import re
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 
@@ -39,6 +49,7 @@ SPARK_ACTIONS = {"count", "collect", "toPandas", "show", "take", "first", "head"
 IO_ATTRS = {"execute", "read_sql", "read_sql_query", "read_sql_table", "query", "get_item", "put_item", "sql"}
 HTTP_MODULES = {"requests", "httpx", "urllib3", "session", "client", "s3", "bq", "bigquery"}
 HTTP_VERBS = {"get", "post", "put", "patch", "delete", "request", "head"}
+SECRET_NAME = re.compile(r"(?i)secret|passw(or)?d|token|api_?key|private_?key|credential")
 
 
 def git(*args: str) -> str:
@@ -48,16 +59,302 @@ def git(*args: str) -> str:
 
 def is_test(path: str) -> bool:
     p = Path(path)
-    return p.name.startswith("test_") or p.stem.endswith("_test") or "tests" in p.parts or p.name == "conftest.py"
+    return (p.name.startswith("test_") or p.stem.endswith("_test") or p.name == "conftest.py"
+            or bool({"tests", "test", "__tests__", "spec"} & set(p.parts[:-1]))
+            or ".test." in p.name or ".spec." in p.name)
 
 
-def added_lines(mb: str, path: str, untracked: bool) -> set[int]:
+def renames(mb: str) -> dict[str, str]:
+    """{new path: old path} for files renamed since mb."""
+    toks, out, i = git("diff", "--name-status", "-z", "-M", mb).split("\0"), {}, 0
+    while i < len(toks) and toks[i]:
+        if toks[i][0] in "RC":
+            out[toks[i + 2]] = toks[i + 1]
+            i += 3
+        else:
+            i += 2
+    return out
+
+
+def added_lines(mb: str, path: str, untracked: bool, old: str | None = None) -> set[int]:
     if untracked:
-        return set(range(1, len(Path(path).read_text(errors="replace").splitlines()) + 1))
+        return set(range(1, len(Path(path).read_text(encoding="utf-8", errors="replace").splitlines()) + 1))
     out = set()
-    for m in re.finditer(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@", git("diff", "-U0", mb, "--", path), re.M):
+    diff = git("diff", "-U0", "-M", mb, "--", *([old, path] if old else [path]))
+    for m in re.finditer(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@", diff, re.M):
         start, count = int(m.group(1)), int(m.group(2)) if m.group(2) is not None else 1
         out.update(range(start, start + count))
+    return out
+
+
+# ---------- imports that don't exist in the installed environment ----------
+# Installed modules are checked by really importing them in a child process (the only reliable answer:
+# packages create submodules and names at import time). The repo's own modules are checked statically,
+# so project code never runs.
+IMPORT_PROBE = r"""
+import importlib, json, sys, warnings
+warnings.simplefilter("ignore")
+out = {}
+for mod, names in json.load(sys.stdin):
+    try:
+        m = importlib.import_module(mod)
+    except ModuleNotFoundError as e:
+        parts = mod.split(".")
+        hit = e.name in {".".join(parts[:i]) for i in range(1, len(parts) + 1)}
+        out[mod] = ["missing" if hit else "unknown", e.name or mod, []]
+        continue
+    except BaseException as e:  # the module exists but fails to import here: can't judge it
+        out[mod] = ["unknown", type(e).__name__, []]
+        continue
+    bad = []
+    for n in names:
+        if hasattr(m, n):
+            continue
+        try:
+            importlib.import_module(mod + "." + n)
+        except ModuleNotFoundError as e:
+            if e.name == mod + "." + n:
+                bad.append(n)
+        except BaseException:
+            pass
+    out[mod] = ["ok", "", bad]
+print(json.dumps(out))
+"""
+PROBE_TIMEOUT = 120  # seconds; importing large packages (pyspark, torch) can take a while
+
+
+def probe_imports(requests: dict[str, set[str]]) -> dict[str, list]:
+    """{module: [status, detail, missing names]} from a child interpreter; {} if it can't run."""
+    if not requests:
+        return {}
+    payload = json.dumps([[m, sorted(n)] for m, n in requests.items()])
+    try:
+        with tempfile.TemporaryDirectory() as cwd:  # so the repo's own modules can't shadow installed ones
+            r = subprocess.run([sys.executable, "-c", IMPORT_PROBE], input=payload, capture_output=True, text=True,
+                               cwd=cwd, timeout=PROBE_TIMEOUT)
+        return json.loads(r.stdout.strip().splitlines()[-1]) if r.returncode == 0 and r.stdout.strip() else {}
+    except (subprocess.TimeoutExpired, ValueError, OSError):
+        return {}
+
+
+def top_spec(top: str, root: str):
+    saved = sys.path[:]
+    sys.path[:0] = [root, os.path.join(root, "src")]
+    try:
+        return importlib.util.find_spec(top)
+    except (ImportError, ValueError):
+        return None
+    finally:
+        sys.path[:] = saved
+
+
+def is_repo_module(spec, root: str) -> bool:
+    locs = [spec.origin] if spec.has_location and spec.origin else []
+    locs += list(spec.submodule_search_locations or [])
+    for loc in locs:
+        p = Path(loc).resolve()
+        if p.is_relative_to(Path(root).resolve()) and not {"site-packages", "dist-packages"} & set(p.parts):
+            return True
+    return False
+
+
+def is_module_file(d: Path, name: str) -> bool:
+    return ((d / f"{name}.py").is_file() or (d / name).is_dir() or (d / f"{name}.pyi").is_file()
+            or any(d.glob(f"{name}.*.so")) or any(d.glob(f"{name}.*.pyd")) or (d / f"{name}.so").is_file())
+
+
+@functools.lru_cache(maxsize=None)
+def defined_names(file: str) -> frozenset[str] | None:
+    """Names a module defines at top level; None if that can't be known statically."""
+    try:
+        tree = ast.parse(Path(file).read_text(encoding="utf-8", errors="replace"))
+    except (OSError, SyntaxError, ValueError):
+        return None
+    names, stack = set(), list(tree.body)
+    while stack:
+        n = stack.pop()
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            names.add(n.name)
+        elif isinstance(n, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
+            for t in n.targets if isinstance(n, ast.Assign) else [n.target]:
+                names |= {x.id for x in ast.walk(t) if isinstance(x, ast.Name)}
+        elif isinstance(n, ast.Import):
+            names |= {a.asname or a.name.split(".")[0] for a in n.names}
+        elif isinstance(n, ast.ImportFrom):
+            if any(a.name == "*" for a in n.names):
+                return None
+            names |= {a.asname or a.name for a in n.names}
+        elif isinstance(n, ast.TypeAlias):
+            names.add(n.name.id)
+        elif isinstance(n, ast.Expr) and "globals()" in ast.unparse(n):
+            return None
+        else:
+            for field in ("body", "orelse", "finalbody", "handlers"):
+                stack += [s for s in getattr(n, field, []) or [] if isinstance(s, ast.AST)]
+    return None if "__getattr__" in names else frozenset(names)
+
+
+def local_target(path: str, root: str, level: int, module: str | None, spec=None) -> Path | None:
+    """File-system path (without .py) of a repo module, for relative or repo-absolute imports."""
+    if level:
+        d = Path(root, path).parent
+        for _ in range(level - 1):
+            d = d.parent
+        return d.joinpath(*module.split(".")) if module else d
+    base = Path(spec.origin).parent if spec.origin and spec.origin.endswith("__init__.py") else None
+    if base is None:
+        locs = list(spec.submodule_search_locations or [])
+        base = Path(locs[0]) if locs else Path(spec.origin).with_suffix("")
+    parts = module.split(".")[1:]
+    return base.joinpath(*parts) if parts else base
+
+
+MODULE_DUNDERS = {"__file__", "__name__", "__doc__", "__path__", "__spec__", "__loader__", "__package__",
+                  "__dict__", "__builtins__", "__all__", "__version__"}
+# import name -> words of its distribution name, where they differ (checked against the dependency files)
+DIST_ALIASES = {"yaml": "pyyaml", "sklearn": "scikit-learn", "cv2": "opencv", "PIL": "pillow", "bs4": "beautifulsoup4",
+                "dateutil": "python-dateutil", "jwt": "pyjwt", "dotenv": "python-dotenv", "attr": "attrs",
+                "Crypto": "pycryptodome", "OpenSSL": "pyopenssl", "docx": "python-docx", "pptx": "python-pptx",
+                "zmq": "pyzmq", "MySQLdb": "mysqlclient", "jose": "python-jose", "multipart": "python-multipart",
+                "google": "google-", "pkg_resources": "setuptools", "magic": "python-magic", "serial": "pyserial"}
+DEP_GLOBS = ("requirements*.txt", "requirements/*.txt", "*/requirements*.txt", "pyproject.toml", "setup.cfg",
+             "setup.py", "Pipfile", "environment*.yml", "constraints*.txt")
+
+
+@functools.lru_cache(maxsize=None)
+def declared_deps(root: str) -> str:
+    """Lower-cased text of the repo's dependency files, '-' and '_' unified."""
+    text = " ".join(f.read_text(encoding="utf-8", errors="replace") for g in DEP_GLOBS for f in Path(root).glob(g)
+                    if f.is_file())
+    return text.lower().replace("_", "-")
+
+
+def is_declared(top: str, root: str) -> bool:
+    deps = declared_deps(root)
+    return any(w in deps for w in {top.lower().replace("_", "-"), DIST_ALIASES.get(top, "\0")})
+
+
+@functools.lru_cache(maxsize=None)
+def version_of(top: str) -> str:
+    """' in installed <dist>==<version>' for an installed distribution, '' for repo or stdlib modules."""
+    try:
+        dist = dists().get(top, [None])[0]
+        return f" in installed {dist}=={importlib.metadata.version(dist)}" if dist else ""
+    except Exception:
+        return ""
+
+
+@functools.lru_cache(maxsize=None)
+def dists() -> dict:
+    return importlib.metadata.packages_distributions()  # scans every installed package: once per run
+
+
+GUARD = re.compile(r"ImportError|ModuleNotFoundError|Exception")
+PLATFORM = re.compile(r"version_info|platform|TYPE_CHECKING|PY\d|sys\.version|os\.name")
+
+
+def optional_lines(tree: ast.AST) -> set[int]:
+    """Lines of imports meant to be optional: try/except ImportError (both branches), suppress(ImportError),
+    version/platform checks, and everything after a module-level `assert sys.platform == ...`."""
+    out = set()
+
+    def span(stmts):
+        for s in stmts:
+            out.update(range(s.lineno, (s.end_lineno or s.lineno) + 1))
+    for n in ast.walk(tree):
+        if isinstance(n, (ast.Try, ast.TryStar)) and any(h.type is None or GUARD.search(ast.unparse(h.type))
+                                                         for h in n.handlers):
+            span(n.body)
+            for h in n.handlers:
+                span(h.body)
+            span(n.orelse)
+        elif isinstance(n, ast.If) and PLATFORM.search(ast.unparse(n.test)):
+            span(n.body)
+            span(n.orelse)
+        elif isinstance(n, (ast.With, ast.AsyncWith)) and any(
+                "suppress" in ast.unparse(i.context_expr) and GUARD.search(ast.unparse(i.context_expr))
+                for i in n.items):
+            span(n.body)
+    for s in getattr(tree, "body", []):
+        if isinstance(s, ast.Assert) and PLATFORM.search(ast.unparse(s.test)):
+            span(tree.body[tree.body.index(s):])  # a module for one platform or version only
+            break
+    return out
+
+
+def import_findings(tree: ast.AST, path: str, added: set[int], root: str, local: set[str],
+                    sites: list[tuple[str, int, str, list[str]]]) -> list:
+    """Static findings for the repo's own modules; imports of installed modules go to `sites` for
+    installed_findings(), so all files share one child interpreter."""
+    optional, out = optional_lines(tree), []
+    lazy = {ln for f in ast.walk(tree) if isinstance(f, (ast.FunctionDef, ast.AsyncFunctionDef))
+            for ln in range(f.body[0].lineno, (f.end_lineno or f.lineno) + 1)}  # imports run only when called
+
+    def bad(node, msg):
+        out.append(("IMPORT", f"{path}:{node.lineno}", msg))
+
+    def check_local(node, label, target: Path, names):
+        if (target / "__init__.py").is_file():
+            file, pkg = target / "__init__.py", target
+        elif target.with_suffix(".py").is_file():
+            file, pkg = target.with_suffix(".py"), None
+        elif target.is_dir():
+            file, pkg = None, target  # namespace package
+        elif is_module_file(target.parent, target.name):
+            return  # extension module or stub: contents unknown
+        else:
+            if any(a.with_suffix(".py").is_file() for a in target.parents if a.is_relative_to(root)):
+                return  # below a plain module (six.moves, os.path style): attributes made at runtime
+            bad(node, f"module `{label}` does not exist in this repo")
+            return
+        defined = defined_names(str(file)) if file else frozenset()
+        for n in names:
+            if (n == "*" or n in MODULE_DUNDERS or (pkg is not None and is_module_file(pkg, n)) or defined is None
+                    or n in defined):
+                continue
+            bad(node, f"`{label}` has no `{n}` (checked in {Path(file or pkg).relative_to(root).as_posix()})")
+
+    for n in ast.walk(tree):
+        if not isinstance(n, (ast.Import, ast.ImportFrom)) or n.lineno not in added or n.lineno in optional:
+            continue
+        if isinstance(n, ast.ImportFrom) and n.level:
+            check_local(n, "." * n.level + (n.module or ""), local_target(path, root, n.level, n.module),
+                        [a.name for a in n.names])
+            continue
+        mods = [(a.name, []) for a in n.names] if isinstance(n, ast.Import) else [(n.module, [a.name for a in n.names])]
+        for mod, names in mods:
+            top = mod.split(".")[0]
+            spec = top_spec(top, root)
+            if spec is None:
+                # a repo module on a path we don't know, or a declared dependency missing from this
+                # interpreter, can't be judged here; tests will show it
+                if (top not in local and top not in sys.stdlib_module_names and n.lineno not in lazy
+                        and not is_declared(top, root)):  # stdlib missing here exists on another OS (msvcrt)
+                    bad(n, f"`{top}` is not installed and not declared in the dependency files: typo, made-up "
+                           "package, or a dependency to add (run with the project's venv if it is installed there)")
+            elif is_repo_module(spec, root):
+                check_local(n, mod, local_target(path, root, 0, mod, spec), names)
+            else:
+                sites.append((path, n.lineno, mod, [x for x in names if x != "*"]))
+    return out
+
+
+OTHER_OS = re.compile(r"(^|[/_])(win|windows|win32|nt|darwin|macos|osx|linux|posix)([/_.]|$)", re.I)
+
+
+def installed_findings(sites: list[tuple[str, int, str, list[str]]]) -> list:
+    probes: dict[str, set[str]] = {}  # installed module -> names imported from it
+    for _, _, mod, names in sites:
+        probes.setdefault(mod, set()).update(names)
+    results, out = probe_imports(probes), []
+    for path, line, mod, names in sites:
+        status, detail, missing = results.get(mod, ["unknown", "", []])
+        hint = f"{version_of(mod.split('.')[0])}; check the API with skill lib-docs"
+        if status == "missing":
+            out.append(("IMPORT", f"{path}:{line}", f"`{detail}` does not exist{hint}"))
+        if mod.split(".")[0] in sys.stdlib_module_names and OTHER_OS.search(path):
+            continue  # stdlib names of another OS (ctypes.WinDLL in _windows.py)
+        out += [("IMPORT", f"{path}:{line}", f"`{mod}` has no `{n}`{hint}") for n in names if n in missing]
     return out
 
 
@@ -212,9 +509,48 @@ class Scanner(ast.NodeVisitor):
         if re.search(r"(?is)\bnot\s+in\s*\(\s*select\b", text):
             self.hit(node, "BUG", "NOT IN (subquery) returns no rows if the subquery has a NULL; use NOT EXISTS / left anti join")
 
+    @staticmethod
+    def _env_secret(node) -> str:
+        """Name of the secret-looking env var read by os.getenv(...)/os.environ.get(...), else ''."""
+        if isinstance(node, ast.Call) and call_name(node) in {("os", "getenv"), ("os.environ", "get")} and node.args:
+            var = node.args[0]
+            if isinstance(var, ast.Constant) and isinstance(var.value, str) and SECRET_NAME.search(var.value):
+                return var.value
+        return ""
+
+    def visit_BoolOp(self, n):
+        if isinstance(n.op, ast.Or) and self._env_secret(n.values[0]) and any(
+                isinstance(v, ast.Constant) and isinstance(v.value, str) and v.value for v in n.values[1:]):
+            self.hit(n, "SECURITY", f"hard-coded fallback for {self._env_secret(n.values[0])}: fail when it is missing")
+        self.generic_visit(n)
+
+    def _security(self, n, recv, name):
+        kw = {k.arg: k.value for k in n.keywords if k.arg}
+
+        def const(v, x):
+            return isinstance(v, ast.Constant) and v.value is x
+        if const(kw.get("shell"), True):
+            self.hit(n, "SECURITY", "shell=True: command injection if any part comes from input; pass an argument list")
+        if recv == "os" and name in {"system", "popen"}:
+            self.hit(n, "SECURITY", f"os.{name}() runs a shell; use subprocess.run([...]) with an argument list")
+        if not recv and name in {"eval", "exec"}:
+            self.hit(n, "SECURITY", f"{name}() runs arbitrary code; use ast.literal_eval, json or explicit dispatch")
+        if recv in {"pickle", "dill", "marshal", "shelve", "cloudpickle"} and name in {"load", "loads", "open"}:
+            self.hit(n, "SECURITY", f"{recv}.{name}() runs code embedded in the data; never use it on untrusted input")
+        if recv == "yaml" and (name in {"unsafe_load", "full_load"} or name in {"load", "load_all"} and "Safe" not in
+                               ast.unparse(kw.get("Loader") or (n.args[1] if len(n.args) > 1 else ast.Constant(None)))):
+            self.hit(n, "SECURITY", "yaml.load without SafeLoader can build arbitrary objects; use yaml.safe_load")
+        if const(kw.get("verify"), False):
+            self.hit(n, "SECURITY", "verify=False turns off TLS certificate checks")
+        if recv == "tempfile" and name == "mktemp":
+            self.hit(n, "SECURITY", "tempfile.mktemp is race-prone; use NamedTemporaryFile or mkstemp")
+        if self._env_secret(n) and len(n.args) > 1 and isinstance(n.args[1], ast.Constant) and n.args[1].value:
+            self.hit(n, "SECURITY", f"hard-coded fallback for {self._env_secret(n)}: fail when it is missing")
+
     def visit_Call(self, n):
         recv, name = call_name(n)
         in_loop = self.loop > 0
+        self._security(n, recv, name)
         if self.spark:
             if name in {"collect", "toPandas"} and not n.args:
                 self.hit(n, "PERF", f"{name}() pulls all rows to the driver; filter/aggregate/limit first or write out")
@@ -272,7 +608,8 @@ def main() -> int:
     base = a.base or next((r for r in BASES if git("rev-parse", "--verify", "--quiet", r).strip()), "HEAD")
     mb = git("merge-base", base, "HEAD").strip() or base
     untracked = set(git("ls-files", "--others", "--exclude-standard").splitlines())
-    changed = [p for p in set(git("diff", "--name-only", "--diff-filter=AMR", mb).splitlines()) | untracked
+    renamed = renames(mb)
+    changed = [p for p in set(git("diff", "--name-only", "-M", "--diff-filter=AMR", mb).splitlines()) | untracked
                if p.endswith((".py", ".sql")) and not SKIP_PARTS.intersection(Path(p).parts) and Path(p).is_file()]
     findings: list[tuple[str, str, str]] = []
 
@@ -290,10 +627,12 @@ def main() -> int:
                 fp = fingerprint(fn)
                 if len(fp) >= 40:
                     index.append((p, q, fn.lineno, fp))
+    local = {part.removesuffix(".py") for p in repo_py for part in Path(p).parts}  # repo module/package names
 
     touched_total = new_total = 0
+    sites: list[tuple[str, int, str, list[str]]] = []
     for path in sorted(changed):
-        added = added_lines(mb, path, path in untracked)
+        added = added_lines(mb, path, path in untracked, renamed.get(path))
         if not added:
             continue
         text = Path(path).read_text(encoding="utf-8", errors="replace")
@@ -315,8 +654,9 @@ def main() -> int:
         sc = Scanner(path, added, spark, pandas, is_test(path))
         sc.visit(tree)
         findings += sc.found
+        findings += import_findings(tree, path, added, top, local, sites)
 
-        base_src = git("show", f"{mb}:{path}")
+        base_src = git("show", f"{mb}:{renamed.get(path, path)}")
         base_fns = {}
         if base_src:
             try:
@@ -376,7 +716,8 @@ def main() -> int:
             if not others:
                 findings.append(("UNUSED", loc, f"new {q}() is not called anywhere; delete it or wire it in"))
 
-    order = {"BUG": 0, "DUPLICATE": 1, "UNUSED": 2, "PERF": 3, "COMPLEXITY": 4}
+    findings += installed_findings(sites)
+    order = {"SECURITY": 0, "BUG": 1, "IMPORT": 2, "DUPLICATE": 3, "UNUSED": 4, "PERF": 5, "COMPLEXITY": 6}
     findings = sorted(set(findings), key=lambda f: (order.get(f[0], 9), f[1]))
     print(f"base: {base} (merge-base {mb[:10]}) | {len(changed)} changed .py/.sql files, "
           f"{touched_total} touched functions ({new_total} new)")

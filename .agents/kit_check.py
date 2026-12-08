@@ -6,10 +6,11 @@
   python .agents/kit_check.py --kit ../devin-kit   # also say whether this repo is behind the shared kit
 
 Checks (stdlib only, offline):
-  1. Python >= 3.9 and git are available, and this is a git repo.
+  1. Python >= 3.13 and git are available, and this is a git repo.
   2. Every kit skill exists in .agents/skills/<name>/SKILL.md (Devin and Copilot both read that folder),
      its frontmatter follows the Agent Skills spec (name = folder, lowercase-hyphen, <= 64 chars;
-     description 1-1024 chars), its scripts compile and answer --help, its relative links resolve.
+     description 1-1024 chars), its scripts compile, answer --help and pass a quick real run where one is
+     known (SMOKE), its relative links resolve.
   3. Every skill named in AGENTS.md / copilot-instructions.md exists.
   4. .github/copilot-instructions.md exists and points Copilot to AGENTS.md.
   5. No skill name appears in two scanned folders (.github/skills, .claude/skills, .devin/skills, ...),
@@ -38,7 +39,10 @@ for _stream in (sys.stdout, sys.stderr):  # never crash on a Windows console cod
 
 SKILL_ROOT = ".agents/skills"
 OTHER_SKILL_DIRS = (".github/skills", ".claude/skills", ".devin/skills", ".cursor/skills", ".codex/skills",
-                    ".cognition/skills", ".windsurf/skills", ".kiro/skills")
+                    ".cognition/skills", ".windsurf/skills", ".kiro/skills", ".codeium/skills")
+# a cheap, read-only real run per script (--help alone misses runtime errors); {skill} = the skill's folder
+SMOKE = {"lib_doc.py": ["json.dumps"], "repo_map.py": ["{skill}/scripts"],
+         "test_matrix.py": ["{skill}/scripts/test_matrix.py"]}
 MANIFEST = ".agents/kit.json"
 NAME_RE = re.compile(r"^[a-z0-9]+(-[a-z0-9]+)*$")
 errors: list[str] = []
@@ -116,13 +120,17 @@ def check_skill(name: str, run_scripts: bool) -> str:
             status = "FAIL"
             continue
         if run_scripts:
-            try:
-                r = subprocess.run([sys.executable, str(s), "--help"], capture_output=True, text=True, timeout=30)
-                if r.returncode != 0:
-                    err(f"skill '{name}': `{s.name} --help` failed: {(r.stderr or r.stdout).strip().splitlines()[-1:]}")
-                    status = "FAIL"
-            except subprocess.TimeoutExpired:
-                warn(f"skill '{name}': `{s.name} --help` took over 30s")
+            runs = [["--help"]] + ([[x.format(skill=folder.as_posix()) for x in SMOKE[s.name]]] if s.name in SMOKE else [])
+            for args in runs:
+                try:
+                    r = subprocess.run([sys.executable, str(s), *args], capture_output=True, text=True, timeout=30)
+                    if r.returncode != 0:
+                        err(f"skill '{name}': `{s.name} {' '.join(args)}` failed: "
+                            f"{(r.stderr or r.stdout).strip().splitlines()[-1:]}")
+                        status = "FAIL"
+                        break
+                except subprocess.TimeoutExpired:
+                    warn(f"skill '{name}': `{s.name} {' '.join(args)}` took over 30s")
     detail = f"{len(scripts)} script(s) run" if scripts else "no scripts"
     if broken:
         detail += f", {broken} broken link(s)"
@@ -137,8 +145,8 @@ def main() -> int:
     a = ap.parse_args()
 
     # 1. environment
-    if sys.version_info < (3, 9):
-        err(f"Python {sys.version.split()[0]} is too old; the kit needs 3.9+ (on Windows try `py -3`)")
+    if sys.version_info < (3, 13):
+        err(f"Python {sys.version.split()[0]} is too old; the kit needs 3.13+ (on Windows try `py -3.13`)")
     git = shutil.which("git")
     top = ""
     if not git:
@@ -188,7 +196,8 @@ def main() -> int:
     # 4. Copilot pointer
     cop = Path(".github/copilot-instructions.md")
     if not cop.is_file():
-        warn("no .github/copilot-instructions.md (Copilot code review and older Copilot clients read only this file)")
+        warn("no .github/copilot-instructions.md: Copilot chat in Visual Studio, JetBrains, Xcode, Eclipse and on "
+             "github.com, and code review in the IDEs, read only this file, not AGENTS.md")
     elif "AGENTS.md" not in cop.read_text(encoding="utf-8", errors="replace"):
         warn(".github/copilot-instructions.md does not mention AGENTS.md; Copilot may miss the rules")
     vs = Path(".vscode/settings.json")

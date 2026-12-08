@@ -75,7 +75,21 @@ def git(*args: str) -> str:
 
 def is_test(path: str) -> bool:
     p = Path(path)
-    return p.name.startswith("test_") or p.stem.endswith("_test") or "tests" in p.parts or p.name == "conftest.py"
+    return (p.name.startswith("test_") or p.stem.endswith("_test") or p.name == "conftest.py"
+            or bool({"tests", "test", "__tests__", "spec"} & set(p.parts[:-1]))
+            or ".test." in p.name or ".spec." in p.name)
+
+
+def renames(mb: str) -> dict[str, str]:
+    """{new path: old path} for files renamed since mb."""
+    toks, out, i = git("diff", "--name-status", "-z", "-M", mb).split("\0"), {}, 0
+    while i < len(toks) and toks[i]:
+        if toks[i][0] in "RC":
+            out[toks[i + 2]] = toks[i + 1]
+            i += 3
+        else:
+            i += 2
+    return out
 
 
 def functions(tree):
@@ -105,7 +119,7 @@ def complexity(fn) -> int:
         elif isinstance(n, ast.BoolOp):
             c += len(n.values) - 1
         elif isinstance(n, ast.comprehension):
-            c += len(n.ifs)
+            c += 1 + len(n.ifs)
         elif type(n).__name__ == "match_case":
             c += 1
         stack.extend(ast.iter_child_nodes(n))
@@ -223,7 +237,8 @@ def changed_targets(base: str | None) -> list[tuple[str, str | None]]:
     base = base or next((r for r in BASES if git("rev-parse", "--verify", "--quiet", r).strip()), "HEAD")
     mb = git("merge-base", base, "HEAD").strip() or base
     untracked = set(git("ls-files", "--others", "--exclude-standard").splitlines())
-    files = [p for p in set(git("diff", "--name-only", "--diff-filter=AMR", mb).splitlines()) | untracked
+    renamed = renames(mb)
+    files = [p for p in set(git("diff", "--name-only", "-M", "--diff-filter=AMR", mb).splitlines()) | untracked
              if p.endswith(".py") and not is_test(p) and not SKIP_PARTS.intersection(Path(p).parts) and Path(p).is_file()]
     targets = []
     for p in sorted(files):
@@ -231,7 +246,8 @@ def changed_targets(base: str | None) -> list[tuple[str, str | None]]:
             added = None
         else:
             added = set()
-            for m in re.finditer(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@", git("diff", "-U0", mb, "--", p), re.M):
+            diff = git("diff", "-U0", "-M", mb, "--", *([renamed[p], p] if p in renamed else [p]))
+            for m in re.finditer(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@", diff, re.M):
                 s, c = int(m.group(1)), int(m.group(2)) if m.group(2) is not None else 1
                 added.update(range(s, s + c))
         try:

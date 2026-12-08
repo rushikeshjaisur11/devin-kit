@@ -1,7 +1,7 @@
 {
   "name": "devin-kit",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Minimal diffs, offline docs, affected tests, edge cases, bug hunting and a self-improving AGENTS.md. Stdlib-only scripts.",
   "keywords": ["minimal-diff", "testing", "edge-cases", "offline", "agents-md"],
-  "skills": ["./skills"]
+  "skills": ["skills"]
 }

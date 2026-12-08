@@ -9,8 +9,9 @@ What it does (nothing is committed; review with `git status` and open a PR):
                                  other skills in the repo are left alone)
 - AGENTS.md                    : created from the kit template if missing; if it exists, only a missing
                                  "## Workflow" section is added at the top. Repo-specific sections are never touched.
-- .github/copilot-instructions.md : created if missing; if it exists, a one-line pointer to AGENTS.md is
-                                 added when it does not mention AGENTS.md yet.
+- .github/copilot-instructions.md : created if missing; if it exists, the kit's block (between the
+                                 devin-kit:begin/end markers) is added at the top or refreshed. Text outside
+                                 the block is never touched. Several Copilot surfaces read only this file.
 - .agents/kit_check.py + .agents/kit.json : the install check and a manifest (kit version, skills, file hashes)
                                  so `python .agents/kit_check.py` can tell Devin and Copilot users what is missing.
 - --with-ci                    : also add .github/workflows/agent-kit-check.yml (runs kit_check on every PR).
@@ -34,7 +35,7 @@ from pathlib import Path
 
 KIT = Path(__file__).resolve().parent
 SKILLS = sorted(p.name for p in (KIT / ".agents" / "skills").iterdir() if (p / "SKILL.md").is_file())
-POINTER = "Follow `AGENTS.md` at the repository root; skills for this repo are in `.agents/skills/`.\n"
+BEGIN, END = "<!-- devin-kit:begin", "<!-- devin-kit:end -->"
 
 
 def workflow_block(template: str) -> str:
@@ -104,15 +105,23 @@ def main() -> int:
                 agents.write_text("".join(lines[:head]) + "\n" + workflow_block(template) + body, encoding="utf-8")
 
     cop = repo / ".github" / "copilot-instructions.md"
+    block = (KIT / ".github" / "copilot-instructions.md").read_text(encoding="utf-8")
+    block = block[block.index(BEGIN):block.index(END) + len(END)] + "\n"
     if not cop.exists():
         changes.append("create .github/copilot-instructions.md")
         if not a.dry_run:
             cop.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(KIT / ".github" / "copilot-instructions.md", cop)
-    elif "AGENTS.md" not in cop.read_text(encoding="utf-8"):
-        changes.append("add AGENTS.md pointer to .github/copilot-instructions.md")
-        if not a.dry_run:
-            cop.write_text(POINTER + "\n" + cop.read_text(encoding="utf-8"), encoding="utf-8")
+            cop.write_text(block, encoding="utf-8")
+    else:
+        text = cop.read_text(encoding="utf-8")
+        if BEGIN in text and END in text:
+            new = text[:text.index(BEGIN)] + block.rstrip("\n") + text[text.index(END) + len(END):]
+        else:
+            new = block + "\n" + text
+        if new != text:
+            changes.append("add or refresh the kit block in .github/copilot-instructions.md")
+            if not a.dry_run:
+                cop.write_text(new, encoding="utf-8")
 
     extras = [(".agents/kit_check.py", True)]
     if a.with_ci:

@@ -23,8 +23,8 @@ skill's folder (repo install: `.agents/skills/agents-md`).
    - CI commands in the facts block are the source of truth. If a command fails, find the working
      variant (CI file, Makefile, README) and note required env vars or flags.
 3. `## Architecture`: 5-10 bullets, each verified in code. What each top-level package or dir does,
-   the main data flow, where config, DB and external clients live. Use
-   `the `codebase-docs` skill (`repo_map.py <dir>`)` and the README. Don't speculate.
+   the main data flow, where config, DB and external clients live. Use the `codebase-docs` skill
+   (`repo_map.py <dir>`) and the README. Don't speculate.
 4. `## Conventions`: only patterns you saw 3+ times in the code and that no linter enforces
    (logging, config access, error handling, test style, naming). One line each.
 5. If other rule files exist (`.cursorrules`, `CLAUDE.md`, `.github/copilot-instructions.md`), copy
