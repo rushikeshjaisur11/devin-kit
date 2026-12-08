@@ -5,6 +5,8 @@ Works with **Devin** and **GitHub Copilot** (both read `.agents/skills/` and `AG
 read only `.github/copilot-instructions.md` get the core rules from a kit-managed block in that file).
 Scripts are Python 3.13+ standard library only, need git, and never touch the network.
 
+How the skills, rules, scripts and plugin fit together: [docs/how-it-works.md](docs/how-it-works.md).
+
 ## Install
 
 **A. Per repo (recommended; required for repos where vendors use Copilot)**
