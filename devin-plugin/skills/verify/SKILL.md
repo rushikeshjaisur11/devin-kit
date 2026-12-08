@@ -1,6 +1,6 @@
 ---
 name: verify
-description: Use for anything about testing and correctness - designing test cases and edge cases for changed code, writing tests (TDD), running only affected tests, hunting probable bugs and slow patterns in the diff, debugging a failure to its root cause, and verifying before saying done or opening a PR. Works offline.
+description: Use for anything about testing and correctness - designing test cases and edge cases for changed code, writing tests (TDD), running only affected tests, checking that tests catch bugs (mutation check), hunting probable bugs and slow patterns in the diff, debugging a failure to its root cause, and verifying before saying done or opening a PR. Works offline.
 ---
 
 # Verify: tests, edge cases, bugs, proof
@@ -28,9 +28,14 @@ Scripts are Python 3.13+ stdlib only and need git. On Windows use `py` if `pytho
    For security-sensitive changes (inputs, auth, SQL, secrets) also run the checklist in
    [references/find-bugs.md](references/find-bugs.md) on your own diff. Its "report only, don't change"
    rule is for reviewing other people's code; on your own diff, fix what you find.
-5. **Full suite once** at the end (`python -m pytest -q`) unless AGENTS.md says it is too slow; then run
+5. **Prove the tests catch bugs** (new logic or a bug fix; skip for docs and pure refactors):
+   `python <skill>/scripts/mutate.py` puts one small bug at a time on your changed lines (`<` to `<=`,
+   `and` to `or`, `return x` to `return None`, n to n + 1, ...) and runs the affected tests. For each
+   SURVIVED, add a test that fails for it, or say in the PR why that mutant behaves the same (equivalent).
+   Files are always restored. Slow suite: `--cmd "python -m pytest -q <focused tests>"`, `--max 15`.
+6. **Full suite once** at the end (`python -m pytest -q`) unless AGENTS.md says it is too slow; then run
    the affected tests plus the test folder of the package you touched.
-6. **Prove it:** no "done", "fixed" or "passing" without the command output in this session:
+7. **Prove it:** no "done", "fixed" or "passing" without the command output in this session:
    [references/verification.md](references/verification.md). Put the commands and pass/fail counts in the PR.
 
 ## When something fails or behaves oddly
@@ -44,6 +49,7 @@ After the fix, `git grep` for the same pattern elsewhere and list other instance
 - Never delete, skip, xfail or loosen an existing assertion to get green. If a test is wrong, say why in the PR.
 - Install nothing new for tests. Property-based tests only if the repo already uses Hypothesis, or the user agrees.
 - Each new test must name the bug it would catch; no tests that restate the implementation.
+  A surviving mutant on a line you changed is that missing test.
 
 ## Sources
 Vendored with their licenses in `LICENSES/`, see `SOURCES.md`: TDD, debugging and verification from

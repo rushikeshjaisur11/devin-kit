@@ -199,6 +199,52 @@ class KnowledgeHubTest(unittest.TestCase):
             self.assertIn("BigQuery retries", (kb / "topics" / "bigquery.md").read_text())
 
 
+class MutateTest(unittest.TestCase):
+    """mutate.py breaks changed lines, reports what the tests miss, and always restores the files."""
+
+    def test_survivors_killed_and_restore(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = scratch_repo(tmp, {"src/age.py": "", "tests/test_age.py": (
+                "import sys\nimport unittest\nsys.path.insert(0, 'src')\nfrom age import is_adult\n\n\n"
+                "class T(unittest.TestCase):\n    def test_far(self):\n"
+                "        self.assertTrue(is_adult(30))\n        self.assertFalse(is_adult(3))\n")})
+            src = repo / "src" / "age.py"
+            write(repo, "src/age.py", "def is_adult(age):\n    print('checking', age)\n    return age >= 18\n")
+            before = src.read_bytes()
+            mutate = ".agents/skills/verify/scripts/mutate.py"
+            cmd = f"{PY} -m unittest discover -s tests -q"
+            listed = run(mutate, "--list", "--cmd", cmd, cwd=repo)
+            self.assertEqual(listed.returncode, 0, listed.stderr)
+            self.assertNotIn("print", listed.stdout)  # log/print arguments are not mutated
+            r = run(mutate, "--cmd", cmd, cwd=repo)
+            self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+            self.assertIn("SURVIVED src/age.py:3  `age >= 18` -> `age > 18`", r.stdout)  # 18 itself is untested
+            self.assertIn("KILLED   src/age.py:3  `return age >= 18` -> `return None`", r.stdout)
+            self.assertEqual(src.read_bytes(), before)
+            self.assertFalse((repo / ".git" / "devin-kit-mutate").exists())
+
+            # a run killed mid-mutant leaves a backup; the next run puts the original back
+            backup = repo / ".git" / "devin-kit-mutate"
+            backup.mkdir()
+            (backup / "1.orig").write_bytes(before)
+            (backup / "index.json").write_text(json.dumps({"src/age.py": ["1.orig", 0]}), encoding="utf-8")
+            src.write_text("def is_adult(age):\n    return None\n", encoding="utf-8")
+            r = run(mutate, "--list", "--cmd", cmd, cwd=repo)
+            self.assertIn("RESTORED src/age.py", r.stdout)
+            self.assertEqual(src.read_bytes(), before)
+
+            # once the boundary is tested, the mutant dies; failing tests stop it before any mutation
+            with open(repo / "tests" / "test_age.py", "a", encoding="utf-8") as f:
+                f.write("\n    def test_edge(self):\n        self.assertTrue(is_adult(18))\n"
+                        "        self.assertFalse(is_adult(17))\n")
+            r = run(mutate, "--cmd", cmd, cwd=repo)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn("verdict: OK", r.stdout)
+            r = run(mutate, "--cmd", f"{PY} -c \"raise SystemExit(1)\"", cwd=repo)
+            self.assertEqual(r.returncode, 2)
+            self.assertIn("tests fail before any mutation", r.stderr)
+
+
 class PluginInSyncTest(unittest.TestCase):
     def test_plugin_version_matches_kit(self):
         plugin = json.loads((KIT / "devin-plugin" / ".devin-plugin" / "plugin.json").read_text())
