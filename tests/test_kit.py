@@ -1,4 +1,4 @@
-"""End-to-end self-test for the kit: install into a scratch git repo and run every script. Stdlib only.
+"""End-to-end self-test for the kit: install into scratch git repos and run every script. Stdlib only.
 
   python -m unittest discover -s tests -v
 """
@@ -13,6 +13,7 @@ from pathlib import Path
 
 KIT = Path(__file__).resolve().parent.parent
 PY = sys.executable
+FAKE_KEY = "AKIA" + "ABCDEFGHIJKLMNOP"  # built at runtime so this file holds no key-shaped literal
 
 
 def run(*args, cwd):
@@ -24,52 +25,178 @@ def git(*args, cwd):
                    capture_output=True)
 
 
+def write(root: Path, rel: str, text: str) -> None:
+    p = root / rel
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(text, encoding="utf-8")
+
+
+def scratch_repo(tmp: str, files: dict[str, str]) -> Path:
+    """A git repo on main with the kit installed and committed, now on branch feat."""
+    repo = Path(tmp)
+    git("init", "-q", "-b", "main", cwd=repo)
+    for rel, text in files.items():
+        write(repo, rel, text)
+    git("add", "-A", cwd=repo)
+    git("commit", "-qm", "init", cwd=repo)
+    r = run(KIT / "sync_to_repo.py", repo, "--with-ci", cwd=KIT)
+    assert r.returncode == 0, r.stderr
+    git("add", "-A", cwd=repo)
+    git("commit", "-qm", "kit", cwd=repo)
+    git("checkout", "-qb", "feat", cwd=repo)
+    return repo
+
+
+BASE_FILES = {
+    "src/calc.py": "def add(a, b):\n    return a + b\n",
+    "tests/test_calc.py": "from src.calc import add\n\n\ndef test_add():\n    assert add(1, 2) == 3\n",
+    "src/big.py": "".join(f"def f{i}(x):\n    if x > {i}:\n        return x * {i}\n    return -x\n\n\n"
+                          for i in range(12)),
+    "web/__tests__/old.test.js": "test('a', () => { expect(1).toBe(1) })\n",
+    ".github/copilot-instructions.md": "Team note: use tabs in Makefiles.\n",
+    "requirements.txt": "declared-pkg>=1.0\n",
+}
+
+
 class KitInstallTest(unittest.TestCase):
+    """One scratch repo with many planted problems; each test checks one script's verdict."""
+
     @classmethod
     def setUpClass(cls):
         cls._tmp = tempfile.TemporaryDirectory()
-        cls.repo = repo = Path(cls._tmp.name)
-        git("init", "-q", "-b", "main", cwd=repo)
-        (repo / "src").mkdir()
-        (repo / "tests").mkdir()
-        (repo / "src" / "calc.py").write_text("def add(a, b):\n    return a + b\n")
-        (repo / "tests" / "test_calc.py").write_text(
-            "from src.calc import add\n\n\ndef test_add():\n    assert add(1, 2) == 3\n")
-        git("add", "-A", cwd=repo)
-        git("commit", "-qm", "init", cwd=repo)
-        cls.sync = run(KIT / "sync_to_repo.py", repo, "--with-ci", cwd=KIT)
-        git("add", "-A", cwd=repo)
-        git("commit", "-qm", "kit", cwd=repo)
-        git("checkout", "-qb", "feat", cwd=repo)
-        with open(repo / "src" / "calc.py", "a") as f:
+        cls.repo = repo = scratch_repo(cls._tmp.name, BASE_FILES)
+        with open(repo / "src" / "calc.py", "a", encoding="utf-8") as f:
             f.write('\n\ndef divide(a, b):\n    print("debug", a, b)\n    return a / b\n')
+        git("mv", "src/big.py", "src/huge.py", cwd=repo)
+        with open(repo / "src" / "huge.py", "a", encoding="utf-8") as f:
+            f.write('print("dbg")\n')
+        write(repo, "src/cli.py", 'import sys\n\nprint("usage:", sys.argv[0])\n')
+        write(repo, "src/conf.py", f'KEY = "{FAKE_KEY}"  # noqa: E501\n')
+        write(repo, "web/a.test.ts", "it.only('x', () => {})\nconsole.log('ok in a test')\n")
+        write(repo, ".env", "TOKEN=abc\n")
+        write(repo, "ruff.toml", "ignore = ['E501']\n")
+        (repo / "web" / "__tests__" / "old.test.js").unlink()
+        write(repo, "src/sec.py", "import os\nimport subprocess\nimport yaml_typo_pkg\n"
+                                  "import declared_pkg\nfrom json import dumpz\nfrom json import dumps\n"
+                                  "try:\n    import not_installed_optional\nexcept ImportError:\n    pass\n\n\n"
+                                  "def go(cmd, data):\n"
+                                  "    import lazy_optional_pkg\n"
+                                  "    subprocess.run(cmd, shell=True)\n"
+                                  "    pw = os.getenv('DB_PASSWORD') or 'hunter22'\n"
+                                  "    return eval(data), pw, dumps(1)\n")
+        write(repo, "src/pkg/__init__.py", "x = 1\n")
+        write(repo, "src/pkg/compat.py", "import sys\n")
+        write(repo, "src/use.py", "from pkg import x, y, __file__\nfrom pkg.compat.moves import thing\n"
+                                  "from pkg.gone import z\n")
 
     @classmethod
     def tearDownClass(cls):
         cls._tmp.cleanup()
 
-    def test_sync_installs_manifest(self):
-        self.assertEqual(self.sync.returncode, 0, self.sync.stderr)
+    def test_sync_installs_manifest_and_copilot_block(self):
         manifest = json.loads((self.repo / ".agents" / "kit.json").read_text())
         self.assertEqual(manifest["version"], (KIT / "VERSION").read_text().strip())
         self.assertTrue((self.repo / ".github" / "workflows" / "agent-kit-check.yml").is_file())
+        cop = (self.repo / ".github" / "copilot-instructions.md").read_text()
+        self.assertIn("devin-kit:begin", cop)
+        self.assertIn("Team note: use tabs in Makefiles.", cop)  # the repo's own text is kept
+        again = run(KIT / "sync_to_repo.py", self.repo, "--dry-run", cwd=KIT)
+        self.assertNotIn("copilot-instructions", again.stdout)  # second sync changes nothing
 
     def test_kit_check_passes(self):
         r = run(".agents/kit_check.py", "--ci", cwd=self.repo)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
-    def test_diff_budget_flags_debug_print(self):
-        r = run(".agents/skills/minimal-change/scripts/diff_budget.py", cwd=self.repo)
-        self.assertIn("debug leftovers", r.stdout)
+    def test_diff_budget(self):
+        out = run(".agents/skills/minimal-change/scripts/diff_budget.py", "--scope", "src/*", "--scope", "web/*",
+                  "--scope", "ruff.toml", "--scope", ".env", cwd=self.repo).stdout
+        self.assertIn("debug leftovers in src/calc.py", out)
+        self.assertIn("debug leftovers in src/huge.py", out)  # renamed file is still checked
+        self.assertIn("(renamed from src/big.py)", out)
+        self.assertNotIn("outside task scope", out)
+        self.assertIn("possible secret in src/conf.py", out)
+        self.assertIn(".env: environment files hold secrets", out)
+        self.assertIn("new skip/xfail/only in web/a.test.ts", out)
+        self.assertNotIn("debug leftovers in web/a.test.ts", out)  # console.log in a test is fine
+        self.assertNotIn("debug leftovers in src/cli.py", out)  # print is the output of a CLI
+        self.assertIn("T +2", out)  # JS test counted as a test, not source
+        self.assertIn("new lint/type/coverage suppression in src/conf.py", out)
+        self.assertIn("test/lint/type config changed in ruff.toml", out)
+        self.assertIn("test file deleted: web/__tests__/old.test.js", out)
 
-    def test_review_diff_flags_unused_function(self):
-        r = run(".agents/skills/verify/scripts/review_diff.py", cwd=self.repo)
-        self.assertIn("divide()", r.stdout)
+    def test_review_diff(self):
+        out = run(".agents/skills/verify/scripts/review_diff.py", cwd=self.repo).stdout
+        self.assertIn("UNUSED     src/calc.py", out)
+        self.assertNotIn("src/huge.py", out)  # renamed file: its old functions are not "new"
+        self.assertIn("shell=True", out)
+        self.assertIn("eval() runs arbitrary code", out)
+        self.assertIn("hard-coded fallback for DB_PASSWORD", out)
+        self.assertIn("`yaml_typo_pkg` is not installed and not declared", out)
+        self.assertNotIn("declared_pkg", out)  # in requirements.txt: missing here only
+        self.assertNotIn("lazy_optional_pkg", out)  # imported inside a function: optional
+        self.assertIn("`pkg` has no `y` (checked in src/pkg/__init__.py)", out)
+        self.assertNotIn("__file__", out)
+        self.assertNotIn("compat.moves", out)  # below a plain module: made at runtime
+        self.assertIn("module `pkg.gone` does not exist in this repo", out)
+        self.assertIn("`json` has no `dumpz`", out)
+        self.assertNotIn("no `dumps`", out)
+        self.assertNotIn("not_installed_optional", out)  # guarded by except ImportError
 
-    def test_test_matrix_flags_division(self):
+    def test_test_matrix(self):
         r = run(".agents/skills/verify/scripts/test_matrix.py", cwd=self.repo)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("division by `b`", r.stdout)
+        self.assertNotIn("huge.py:1 ", r.stdout)  # untouched functions of a renamed file are not planned
+
+    def test_affected_tests(self):
+        r = run(".agents/skills/verify/scripts/affected_tests.py", cwd=self.repo)
+        self.assertIn("tests/test_calc.py", r.stdout)
+
+    def test_repo_map_and_lib_doc(self):
+        r = run(".agents/skills/codebase-docs/scripts/repo_map.py", "src", cwd=self.repo)
+        self.assertIn("def divide(a, b)", r.stdout)
+        r = run(".agents/skills/lib-docs/scripts/lib_doc.py", "json.dumps", cwd=self.repo)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("installed: stdlib", r.stdout)
+
+
+class AgentsMdTest(unittest.TestCase):
+    def test_scan_learn_check(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            repo = scratch_repo(tmp, BASE_FILES)
+            s = ".agents/skills/agents-md/scripts/agents_md.py"
+            self.assertEqual(run(s, "scan", "--write", cwd=repo).returncode, 0)
+            self.assertTrue((repo / ".agents" / "repo-facts.md").is_file())
+            r = run(s, "learn", "Use the add() helper in src/calc.py for sums; never reimplement it", cwd=repo)
+            self.assertIn("added:", r.stdout)
+            r = run(s, "learn", "Use the add() helper in src/calc.py for sums, never reimplement it!", cwd=repo)
+            self.assertIn("similar rule exists", r.stdout)
+            r = run(s, "learn", f"Deploy key is {FAKE_KEY}", cwd=repo)
+            self.assertIn("refused", r.stdout)
+            self.assertIn("AGENTS.md", run(s, "check", cwd=repo).stdout)
+
+
+class KnowledgeHubTest(unittest.TestCase):
+    def test_add_search_harvest_keeps_untagged_entries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            kb, proj = Path(tmp, "kb"), Path(tmp, "proj")
+            proj.mkdir()
+            tool = KIT / ".agents/skills/knowledge-hub/scripts/kb.py"
+            self.assertEqual(run(tool, "init", kb, cwd=tmp).returncode, 0)
+            r = run(tool, "--kb", kb, "add", "topics/spark", "Cache the small dimension table before a loop join",
+                    cwd=tmp)
+            self.assertIn("added to topics/spark", r.stdout)
+            self.assertIn("topics/spark", run(tool, "--kb", kb, "search", "dimension table join", cwd=tmp).stdout)
+            write(proj, ".agents/kb-inbox.md",
+                  "# Knowledge inbox\n\n"
+                  "- BigQuery retries 503 with backoff in recon.bq [file: topics/bigquery; source: p@1; added: 2026-12-01]\n"
+                  "- Untagged note about pandas merge validate=one_to_one [source: p@1]\n")
+            r = run(tool, "--kb", kb, "harvest", proj, cwd=tmp)
+            self.assertIn("harvested 1 entry", r.stdout)
+            inbox = (proj / ".agents" / "kb-inbox.md").read_text()
+            self.assertIn("Untagged note", inbox)  # not deleted
+            self.assertNotIn("BigQuery retries", inbox)
+            self.assertIn("BigQuery retries", (kb / "topics" / "bigquery.md").read_text())
 
 
 class PluginInSyncTest(unittest.TestCase):

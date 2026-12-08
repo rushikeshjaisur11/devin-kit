@@ -8,7 +8,7 @@
   agents_md.py learn "RULE" --replace   # replace the most similar existing rule
   agents_md.py check             # size limits, stale facts, stale paths, duplicates, unfilled sections
 
-Stdlib only (Python 3.9+). Never reads .env files or prints secret values.
+Stdlib only (Python 3.13+). Never reads .env files or prints secret values.
 """
 from __future__ import annotations
 

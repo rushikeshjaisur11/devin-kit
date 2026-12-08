@@ -6,7 +6,7 @@ description: Use for anything about testing and correctness - designing test cas
 # Verify: tests, edge cases, bugs, proof
 
 `<skill>` below means this skill's folder. In a repo install it is `.agents/skills/verify`.
-Scripts are Python 3.9+ stdlib only and need git. On Windows use `py` if `python` is not found.
+Scripts are Python 3.13+ stdlib only and need git. On Windows use `py` if `python` is not found.
 
 ## Workflow for any code change
 1. **Plan cases** before or right after writing code:
@@ -18,13 +18,16 @@ Scripts are Python 3.9+ stdlib only and need git. On Windows use `py` if `python
    `python <skill>/scripts/affected_tests.py` (add `--run` to execute; `--base <branch>` if not main/master).
    On a failure, re-run just that test: `python -m pytest -q path::test_name`.
 4. **Hunt bugs in your diff:**
-   `python <skill>/scripts/review_diff.py` flags probable bugs (silent excepts, mutable defaults, `is` with
-   literals, NOT IN with NULLs, f-string SQL, blocking calls in async), duplicates of existing functions,
-   new code nothing calls, complexity growth, and slow patterns (Spark collect/toPandas/UDF/actions in
-   loops, pandas row loops, I/O per loop iteration, SELECT *). Fix each finding or justify it in the PR.
+   `python <skill>/scripts/review_diff.py` (run it with the project's venv python) flags security risks
+   (shell=True, eval, pickle/yaml.load, verify=False, hard-coded secret fallbacks), imports of modules or
+   names that don't exist in the repo or the installed versions (made-up APIs, typos), probable bugs (silent excepts, mutable defaults, `is`
+   with literals, NOT IN with NULLs, f-string SQL, blocking calls in async), duplicates of existing
+   functions, new code nothing calls, complexity growth, and slow patterns (Spark collect/toPandas/UDF/
+   actions in loops, pandas row loops, I/O per loop iteration, SELECT *). Fix each finding or justify it in the PR.
    Then read your diff once against the checklist in [references/test-design.md](references/test-design.md#5-probable-bug-checklist-read-your-diff-once-against-this).
    For security-sensitive changes (inputs, auth, SQL, secrets) also run the checklist in
-   [references/find-bugs.md](references/find-bugs.md) on your own diff, then fix what you find.
+   [references/find-bugs.md](references/find-bugs.md) on your own diff. Its "report only, don't change"
+   rule is for reviewing other people's code; on your own diff, fix what you find.
 5. **Full suite once** at the end (`python -m pytest -q`) unless AGENTS.md says it is too slow; then run
    the affected tests plus the test folder of the package you touched.
 6. **Prove it:** no "done", "fixed" or "passing" without the command output in this session:
@@ -32,7 +35,9 @@ Scripts are Python 3.9+ stdlib only and need git. On Windows use `py` if `python
 
 ## When something fails or behaves oddly
 Root cause first, fix second: [references/debugging/debugging.md](references/debugging/debugging.md).
+If it worked at an earlier commit, `git bisect` finds the commit that broke it.
 After 3 failed fixes, stop and question the approach instead of trying a 4th.
+After the fix, `git grep` for the same pattern elsewhere and list other instances in the PR.
 
 ## Rules
 - Unit tests never touch network, cloud, DB or cluster: mock at the boundary, reuse existing fixtures.

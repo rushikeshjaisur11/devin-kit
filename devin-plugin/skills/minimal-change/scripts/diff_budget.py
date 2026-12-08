@@ -3,6 +3,8 @@
 
 Compares the working tree (commits + staged + unstaged + untracked) with merge-base(BASE, HEAD).
 Exit 0 = OK, 1 = REVIEW (over budget or something to clean up). Stdlib only, offline.
+Also flags: secrets in added lines, .env files, files over 1 MB, debug leftovers, removed assertions,
+new skip/xfail/.only, new lint/type suppressions, edited test/lint/coverage config, new dependencies.
 
   diff_budget.py                                # defaults: 5 source files, 150 source lines
   diff_budget.py --max-files 3 --max-lines 80
@@ -28,8 +30,21 @@ for _stream in (sys.stdout, sys.stderr):  # never crash on a Windows console cod
 BASES = ("origin/main", "origin/master", "origin/develop", "main", "master", "develop")
 DEP_FILES = ("requirements*.txt", "pyproject.toml", "setup.py", "setup.cfg", "Pipfile*",
              "poetry.lock", "uv.lock", "environment*.yml", "package.json", "pom.xml", "build.gradle*")
-DEBUG_RE = re.compile(r"^\s*(print\(|breakpoint\(\)|import pdb|pdb\.set_trace|console\.log)")
-SKIP_RE = re.compile(r"pytest\.mark\.(skip|xfail)|@unittest\.skip|\.skip\(")
+CHECK_CONFIGS = (".flake8", "ruff.toml", ".ruff.toml", ".pylintrc", "pylintrc", "mypy.ini", ".coveragerc",
+                 "pytest.ini", "tox.ini", "setup.cfg", ".eslintrc*", "eslint.config.*",
+                 "jest.config.*", "vitest.config.*", "tsconfig*.json", ".pre-commit-config.yaml")
+CODE_EXT = (".py", ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx")
+DEBUG_RE = re.compile(r"^\s*(print\(|breakpoint\(\)|import pdb|pdb\.set_trace|console\.log|debugger;?\s*$)")
+SKIP_RE = re.compile(r"pytest\.mark\.(skip|xfail)|@unittest\.skip|\.skip\(|\.only\(|\b(fdescribe|fit|xdescribe|xit)\(")
+ASSERT_RE = re.compile(r"\bassert|\bexpect\(|\.should\b")
+SUPPRESS_RE = re.compile(r"#\s*(noqa|type:\s*ignore|pragma:\s*no\s*cover|pylint:\s*disable)"
+                         r"|eslint-disable|@ts-(ignore|nocheck|expect-error)")
+SECRET_RE = re.compile(
+    r"AKIA[0-9A-Z]{16}|\b(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,}"
+    r"|\bsk-[A-Za-z0-9_-]{20,}|\bxox[abprs]-[A-Za-z0-9-]{10,}|-----BEGIN [A-Z ]*PRIVATE KEY-----"
+    r"|(?i:(password|passwd|secret|api[_-]?key|access[_-]?key|token)['\"]?\s*[:=]\s*['\"][^'\"\s]{8,}['\"])"
+    r"|://[^/\s:@'\"]+:[^@\s'\"]{3,}@")
+BIG_FILE = 1_000_000  # bytes; larger files bloat the repo and every clone
 JUNK_PARTS = {"__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".ipynb_checkpoints", ".tox"}
 
 
@@ -54,31 +69,44 @@ def is_knowledge(path: str) -> bool:
 
 def is_test(path: str) -> bool:
     p = Path(path)
-    return (p.name.startswith("test_") or p.stem.endswith("_test") or "tests" in p.parts
-            or p.name == "conftest.py")
+    return (p.name.startswith("test_") or p.stem.endswith("_test") or p.name == "conftest.py"
+            or bool({"tests", "test", "__tests__", "spec"} & set(p.parts[:-1]))
+            or ".test." in p.name or ".spec." in p.name)
 
 
-def numstat(*extra: str, ref: str) -> dict[str, tuple[int, int]]:
-    out = {}
-    for line in git("diff", "--numstat", *extra, ref).splitlines():
-        add, dele, path = line.split("\t", 2)
+def numstat(*extra: str, ref: str) -> tuple[dict[str, tuple[int, int]], dict[str, str]]:
+    """({new path: (added, deleted)}, {new path: old path} for renames)."""
+    out, renamed = {}, {}
+    toks = git("diff", "--numstat", "-z", "-M", *extra, ref).split("\0")
+    i = 0
+    while i < len(toks) and toks[i]:
+        add, dele, path = toks[i].split("\t", 2)
+        i += 1
+        if not path:  # rename: old and new path follow as separate fields
+            old, path = toks[i], toks[i + 1]
+            renamed[path] = old
+            i += 2
         out[path] = (int(add) if add != "-" else 0, int(dele) if dele != "-" else 0)
-    return out
+    return out, renamed
 
 
-def added_lines(ref: str, path: str, untracked: bool) -> list[str]:
+def diff_lines(ref: str, path: str, old: str | None, sign: str) -> list[str]:
+    paths = [old, path] if old else [path]
+    diff = git("diff", "-U0", "-M", ref, "--", *paths).splitlines()
+    return [l[1:] for l in diff if l.startswith(sign) and not l.startswith(sign * 3)]
+
+
+def added_lines(ref: str, path: str, untracked: bool, old: str | None = None) -> list[str]:
     if untracked:
         try:
             return Path(path).read_text(encoding="utf-8", errors="replace").splitlines()
         except OSError:
             return []
-    diff = git("diff", "-U0", ref, "--", path).splitlines()
-    return [l[1:] for l in diff if l.startswith("+") and not l.startswith("+++")]
+    return diff_lines(ref, path, old, "+")
 
 
-def removed_lines(ref: str, path: str) -> list[str]:
-    diff = git("diff", "-U0", ref, "--", path).splitlines()
-    return [l[1:] for l in diff if l.startswith("-") and not l.startswith("---")]
+def removed_lines(ref: str, path: str, old: str | None = None) -> list[str]:
+    return diff_lines(ref, path, old, "-")
 
 
 def main() -> int:
@@ -97,8 +125,8 @@ def main() -> int:
 
     base = a.base or next((r for r in BASES if git("rev-parse", "--verify", "--quiet", r).strip()), "HEAD")
     mb = git("merge-base", base, "HEAD").strip() or base
-    stats = numstat(ref=mb)
-    stats_w = numstat("-w", ref=mb)
+    stats, renamed = numstat(ref=mb)
+    stats_w, _ = numstat("-w", ref=mb)
     new_files = set(git("diff", "--name-only", "--diff-filter=A", mb).splitlines())
     untracked = {u for u in git("ls-files", "--others", "--exclude-standard").splitlines() if not is_junk(u)}
     for u in untracked:
@@ -121,21 +149,42 @@ def main() -> int:
         fix.append("whitespace/format-only changes (revert with `git checkout " + mb[:10] + " -- <file>`): "
                    + ", ".join(ws_only))
     for p in stats:
-        if not p.endswith((".py", ".js", ".ts")) or is_knowledge(p):
+        if is_knowledge(p):
             continue
-        added = added_lines(mb, p, p in untracked)
+        if not Path(p).is_file():  # deleted
+            if is_test(p) and p.endswith(CODE_EXT):
+                review.append(f"test file deleted: {p} - say in the PR why its cases are no longer needed")
+            continue
+        name = Path(p).name
+        if name.startswith(".env") and not name.endswith((".example", ".sample", ".template", ".dist")):
+            fix.append(f"{p}: environment files hold secrets; don't commit it (add it to .gitignore)")
+        if os.path.getsize(p) > BIG_FILE:
+            review.append(f"{p} is {os.path.getsize(p) // 1024} KB; large files bloat every clone (keep it out of git?)")
+        added = added_lines(mb, p, p in untracked, renamed.get(p))
+        secrets = [l.strip()[:60] for l in added if SECRET_RE.search(l)]
+        if secrets:
+            msg = f"possible secret in {p}: {secrets[:2]} - remove it, rotate it if real, read it from an env var"
+            (review if is_test(p) else fix).append(msg)
+        if any(fnmatch.fnmatch(name, g) for g in CHECK_CONFIGS):
+            review.append(f"test/lint/type config changed in {p}: make sure no check was loosened or disabled")
+        if not p.endswith(CODE_EXT):
+            continue
         if not is_test(p):
-            dbg = [l.strip() for l in added if DEBUG_RE.match(l)]
+            cli = re.search(r"__main__|argparse|sys\.argv", Path(p).read_text(encoding="utf-8", errors="replace"))
+            dbg = [l.strip() for l in added if DEBUG_RE.match(l) and not (cli and "print(" in l)]  # CLI output
             if dbg:
                 fix.append(f"debug leftovers in {p}: {dbg[:3]}")
         else:
-            gone = [l.strip() for l in removed_lines(mb, p) if "assert" in l]
+            gone = [l.strip() for l in removed_lines(mb, p, renamed.get(p)) if ASSERT_RE.search(l)]
             if gone and p not in untracked:
                 review.append(f"assertions removed from {p} ({len(gone)}) - make sure tests were not weakened")
             skips = [l.strip() for l in added if SKIP_RE.search(l)]
             if skips:
-                review.append(f"new skip/xfail in {p}: {skips[:2]}")
-        todo = [l.strip() for l in added if re.search(r"#\s*(TODO|FIXME|XXX)", l)]
+                review.append(f"new skip/xfail/only in {p}: {skips[:2]}")
+        suppress = [l.strip() for l in added if SUPPRESS_RE.search(l)]
+        if suppress:
+            review.append(f"new lint/type/coverage suppression in {p}: {suppress[:2]} - fix the cause instead?")
+        todo = [l.strip() for l in added if re.search(r"(#|//)\s*(TODO|FIXME|XXX)", l)]
         if todo:
             review.append(f"new TODO/FIXME in {p}: {todo[:2]}")
     deps = [p for p in stats if any(fnmatch.fnmatch(Path(p).name, g) for g in DEP_FILES)]
@@ -157,7 +206,8 @@ def main() -> int:
         print(f"agent knowledge (not counted): {len(know)} files")
     for p, (ad, de) in sorted(stats.items(), key=lambda kv: -sum(kv[1])):
         kind = "K" if p in know else "T" if is_test(p) else "S"
-        print(f"  {kind} +{ad:<4} -{de:<4} {p}{'  (new)' if p in new_files else ''}")
+        note = "  (new)" if p in new_files else f"  (renamed from {renamed[p]})" if p in renamed else ""
+        print(f"  {kind} +{ad:<4} -{de:<4} {p}{note}")
     if over:
         fix.append("OVER BUDGET: remove anything not required by the task, or justify each extra file in the PR")
     for m in fix:

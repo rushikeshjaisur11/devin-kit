@@ -1,8 +1,9 @@
 # devin-kit
 
 Skills and rules that make AI coding agents write minimal, tested, efficient code on a restricted network.
-Works with **Devin** and **GitHub Copilot** (both read `.agents/skills/` and `AGENTS.md`).
-Scripts are Python 3.9+ standard library only, need git, and never touch the network.
+Works with **Devin** and **GitHub Copilot** (both read `.agents/skills/` and `AGENTS.md`; Copilot surfaces that
+read only `.github/copilot-instructions.md` get the core rules from a kit-managed block in that file).
+Scripts are Python 3.13+ standard library only, need git, and never touch the network.
 
 ## Install
 
@@ -13,7 +14,8 @@ python sync_to_repo.py /path/to/project --dry-run   # see what changes
 python sync_to_repo.py /path/to/project             # copy skills, add AGENTS.md + .github/copilot-instructions.md
 ```
 Commit on a branch and open a PR. Re-run after you update the kit (bump `VERSION`): it replaces the kit's own
-skill folders and the `## Workflow` section of AGENTS.md, and never touches the repo-specific sections. Then, once per repo, ask the agent:
+skill folders, the `## Workflow` section of AGENTS.md and the `devin-kit` block of copilot-instructions.md, and
+never touches the repo-specific sections. Then, once per repo, ask the agent:
 `Use skill agents-md section A to set up AGENTS.md for this repo and open a PR.`
 
 **B. Devin-only teams: one plugin for every repo (no copying)**
@@ -55,8 +57,8 @@ repo is behind the shared kit's `VERSION`. Add `--with-ci` to `sync_to_repo.py` 
 ## Skills
 | Skill | What it does |
 |---|---|
-| `minimal-change` | Smallest-diff workflow. `diff_budget.py`: change size vs budget, out-of-scope files, whitespace-only churn, debug prints, removed assertions, new dependencies |
-| `verify` | Testing and correctness in one folder. `test_matrix.py`: edge cases, boundaries, enum values, error paths and data risks per changed function. `affected_tests.py`: runs only tests reached from your diff. `review_diff.py`: probable bugs, duplicates of existing functions, unused new code, complexity growth, slow Spark/pandas/SQL/loop patterns. References: test design and edge-case catalog, TDD, debugging, verification, security bug checklist, property-based testing |
+| `minimal-change` | Smallest-diff workflow. `diff_budget.py`: change size vs budget, out-of-scope files, whitespace-only churn, secrets, `.env` and files over 1 MB, debug prints, removed assertions, new skip/xfail/`.only`, new lint/type suppressions, edited test/lint config, new dependencies |
+| `verify` | Testing and correctness in one folder. `test_matrix.py`: edge cases, boundaries, enum values, error paths and data risks per changed function. `affected_tests.py`: runs only tests reached from your diff. `review_diff.py`: security risks, imports that don't exist in the installed versions, probable bugs, duplicates of existing functions, unused new code, complexity growth, slow Spark/pandas/SQL/loop patterns. References: test design and edge-case catalog, TDD, debugging, verification, security bug checklist, property-based testing |
 | `codebase-docs` | `repo_map.py`: fresh API map of the current branch (signatures + docstrings) instead of stale docs |
 | `lib-docs` | `lib_doc.py`: signatures, docstrings and source from the installed library version, offline |
 | `agents-md` | `agents_md.py`: `scan --write` puts repo facts in `.agents/repo-facts.md` (read on demand); `learn` adds one-line lessons (deduped, max 25, refuses secrets); `check` enforces size (80/100 lines) and flags stale facts, dead paths and rules to merge |

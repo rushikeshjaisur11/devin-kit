@@ -400,10 +400,11 @@ def cmd_harvest(a) -> int:
         print(f"no inbox entries in {proj.name}")
         return 0
     moved = skipped = 0
+    keep = []  # entries without a [file: ...] tag stay in the inbox for a person to fix
     for line in lines:
         m = re.search(r"\[file: ([^;\]]+);\s*(.*)\]\s*$", line)
         if not m:
-            skipped += 1
+            keep.append(line)
             continue
         target, meta = m.group(1).strip(), m.group(2).strip()
         text = line[2:m.start()].strip()
@@ -415,9 +416,12 @@ def cmd_harvest(a) -> int:
         write(p, body.rstrip("\n") + f"\n- {text} [{meta}]\n")
         ensure_index(kb, p)
         moved += 1
-    write(inbox, read(inbox).split("\n- ")[0].rstrip("\n") + "\n")  # keep the header, drop moved entries
+    header = read(inbox).split("\n- ")[0].rstrip("\n") + "\n"  # keep the header, drop moved entries
+    write(inbox, header + ("\n" + "\n".join(keep) + "\n" if keep else ""))
     print(f"harvested {moved} entr{'y' if moved == 1 else 'ies'} from {proj.name} into {kb.name}"
-          f"{f', skipped {skipped} duplicate/malformed' if skipped else ''}. Commit both repos.")
+          f"{f', skipped {skipped} duplicate(s)' if skipped else ''}"
+          f"{f'; {len(keep)} entr(ies) without [file: ...] left in {INBOX}: add the tag and harvest again' if keep else ''}"
+          ". Commit both repos.")
     return 0
 
 
@@ -481,7 +485,7 @@ def cmd_init(a) -> int:
     write(kb / ".github" / "workflows" / "kb-check.yml",
           "name: kb-check\non:\n  pull_request:\njobs:\n  check:\n    runs-on: ubuntu-latest\n    steps:\n"
           "      - uses: actions/checkout@v4\n      - uses: actions/setup-python@v5\n        with:\n"
-          "          python-version: \"3.11\"\n      - run: python tools/kb.py --kb . check\n")
+          "          python-version: \"3.13\"\n      - run: python tools/kb.py --kb . check\n")
     print(f"created knowledge base skeleton in {kb} (with tools/kb.py and a CI check). "
           "Next: git init, commit, push, and connect the repo to Devin so it is cloned under ~/repos/.")
     return 0
@@ -575,7 +579,13 @@ def cmd_publish(a) -> int:
         sys.exit(f"{kb} is not a git checkout")
     raw = subprocess.run(["git", "status", "--porcelain=v1", "-z", "--untracked-files=all"], cwd=kb,
                          capture_output=True, text=True).stdout
-    changed = [e[3:] for e in raw.split("\0") if len(e) > 3 and e[2] == " "]
+    changed, toks, i = [], raw.split("\0"), 0
+    while i < len(toks):  # entries are "XY path"; a rename or copy entry is followed by its old path
+        e, i = toks[i], i + 1
+        if len(e) > 3 and e[2] == " ":
+            changed.append(e[3:])
+            if "R" in e[:2] or "C" in e[:2]:
+                i += 1
     if not changed:
         print("nothing to publish")
         return 0

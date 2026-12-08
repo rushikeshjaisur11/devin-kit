@@ -5,7 +5,7 @@ description: Use when you need to understand repo structure, find where somethin
 
 # Codebase docs, always from the current branch
 
-The code on the current branch is the source of truth. READMEs, wiki pages, DeepWiki, Knowledge and your
+The code on the current branch is the source of truth. READMEs, wiki pages, DeepWiki and your
 own memory can be stale. When they disagree with the code, the code wins.
 
 `<skill>` = this skill's folder (repo install: `.agents/skills/codebase-docs`).
