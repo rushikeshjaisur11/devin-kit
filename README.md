@@ -69,3 +69,7 @@ Vendored third-party content and licenses: `.agents/skills/verify/SOURCES.md`, `
 ## Tune
 - `diff_budget.py --max-files 3 --max-lines 80`, `review_diff.py --max-complexity 12`
 - `--base develop` on any script if the default branch is not main/master.
+
+## Develop the kit
+`python -m unittest discover -s tests -v` installs the kit into a scratch repo and runs every script;
+it also fails if `devin-plugin/` is stale (run `python build_plugin.py`). Bump `VERSION` and `plugin.json` together.
