@@ -1,0 +1,16 @@
+name: agent-kit-check
+# Fails a PR when the agent skills that Devin and Copilot rely on are missing or broken.
+on:
+  pull_request:
+    paths: [".agents/**", "AGENTS.md", ".github/copilot-instructions.md", ".github/skills/**", ".claude/skills/**"]
+jobs:
+  kit-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: python .agents/kit_check.py --ci

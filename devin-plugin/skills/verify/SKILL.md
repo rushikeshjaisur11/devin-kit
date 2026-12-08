@@ -1,0 +1,46 @@
+---
+name: verify
+description: Use for anything about testing and correctness - designing test cases and edge cases for changed code, writing tests (TDD), running only affected tests, hunting probable bugs and slow patterns in the diff, debugging a failure to its root cause, and verifying before saying done or opening a PR. Works offline.
+---
+
+# Verify: tests, edge cases, bugs, proof
+
+`<skill>` below means this skill's folder. In a repo install it is `.agents/skills/verify`.
+Scripts are Python 3.9+ stdlib only and need git. On Windows use `py` if `python` is not found.
+
+## Workflow for any code change
+1. **Plan cases** before or right after writing code:
+   `python <skill>/scripts/test_matrix.py` lists, per changed function: existing tests, branches,
+   input edge cases, boundaries, enum values, error paths, external calls, data risks, non-determinism.
+   Choose the minimal set with [references/test-design.md](references/test-design.md).
+2. **Write tests** test-first for bug fixes and new logic: [references/tdd/tdd.md](references/tdd/tdd.md).
+3. **Run only affected tests** while iterating:
+   `python <skill>/scripts/affected_tests.py` (add `--run` to execute; `--base <branch>` if not main/master).
+   On a failure, re-run just that test: `python -m pytest -q path::test_name`.
+4. **Hunt bugs in your diff:**
+   `python <skill>/scripts/review_diff.py` flags probable bugs (silent excepts, mutable defaults, `is` with
+   literals, NOT IN with NULLs, f-string SQL, blocking calls in async), duplicates of existing functions,
+   new code nothing calls, complexity growth, and slow patterns (Spark collect/toPandas/UDF/actions in
+   loops, pandas row loops, I/O per loop iteration, SELECT *). Fix each finding or justify it in the PR.
+   Then read your diff once against the checklist in [references/test-design.md](references/test-design.md#5-probable-bug-checklist-read-your-diff-once-against-this).
+   For security-sensitive changes (inputs, auth, SQL, secrets) also run the checklist in
+   [references/find-bugs.md](references/find-bugs.md) on your own diff, then fix what you find.
+5. **Full suite once** at the end (`python -m pytest -q`) unless AGENTS.md says it is too slow; then run
+   the affected tests plus the test folder of the package you touched.
+6. **Prove it:** no "done", "fixed" or "passing" without the command output in this session:
+   [references/verification.md](references/verification.md). Put the commands and pass/fail counts in the PR.
+
+## When something fails or behaves oddly
+Root cause first, fix second: [references/debugging/debugging.md](references/debugging/debugging.md).
+After 3 failed fixes, stop and question the approach instead of trying a 4th.
+
+## Rules
+- Unit tests never touch network, cloud, DB or cluster: mock at the boundary, reuse existing fixtures.
+- Never delete, skip, xfail or loosen an existing assertion to get green. If a test is wrong, say why in the PR.
+- Install nothing new for tests. Property-based tests only if the repo already uses Hypothesis, or the user agrees.
+- Each new test must name the bug it would catch; no tests that restate the implementation.
+
+## Sources
+Vendored with their licenses in `LICENSES/`, see `SOURCES.md`: TDD, debugging and verification from
+obra/superpowers (MIT); find-bugs from getsentry/skills (Apache-2.0); property-based testing from
+trailofbits/skills (CC BY-SA 4.0). Scripts and test-design.md are part of this kit.

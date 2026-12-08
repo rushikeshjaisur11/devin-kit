@@ -1,0 +1,21 @@
+# devin-kit rules (always on in every repo)
+
+Workflows are this plugin's skills; load the named skill when its step applies. `<skill>` in a skill means
+that skill's folder. Repo-specific commands, architecture, conventions and learned rules live in each repo's
+own AGENTS.md; if a repo has none, run skill agents-md section A first.
+
+## Workflow
+1. Search shared knowledge from all our projects first: skill `knowledge-hub` (`kb.py search`).
+   Then context from the current code, not memory or stale docs: skill `codebase-docs`.
+   Check third-party APIs against the installed version: skill `lib-docs`. Assume no internet.
+2. Smallest correct diff: skill `minimal-change` (principles: `karpathy-guidelines`).
+   No refactors, renames, reformatting, new dependencies or new abstractions unless the task asks.
+3. Test cases, edge cases, bug hunting, debugging, proof: skill `verify`.
+4. Before the PR: `diff_budget.py` (minimal-change) and `review_diff.py` (verify) clean or justified,
+   full test suite once, and command output as evidence before saying "done".
+5. Learned something non-obvious? Repo-only: one line with skill `agents-md` (`learn`).
+   Useful to other projects too: skill `knowledge-hub` (`kb.py add`, then `kb.py publish`).
+6. PR description, 10 lines max: what changed, why, commands run with results.
+
+If the task is ambiguous, state your assumption in one line and continue.
+Scripts need Python 3.9+ and git; on Windows use `py` if `python` is not found.
